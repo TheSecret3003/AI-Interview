@@ -16,6 +16,8 @@ import traceback
 import edge_tts
 from psycopg2.extras import RealDictCursor
 from langchain_openai import ChatOpenAI
+from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.tools import tool
 
 from database import get_db_connection
 from mailer import send_email
@@ -755,8 +757,28 @@ async def analyze_interview(payload: InterviewPayload, background_tasks: Backgro
     }
 
 
+def load_candidate_cv(email: str) -> str:
+    """Latest CV text the candidate submitted (stored by the CV screening stage)."""
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT resume_text FROM candidate_score WHERE email = %s AND score_type = 'CV Score' "
+            "ORDER BY created_at DESC LIMIT 1",
+            (email,),
+        )
+        row = cur.fetchone()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        print("Agent tool: CV lookup failed:", e)
+        return "CV could not be loaded."
+    # ponytail: first 6000 chars covers a normal CV; chunk/search it if CVs get longer.
+    return (row[0] or "")[:6000] if row and row[0] else "No CV found for this candidate."
+
+
 @router.post("/interview-agent/next")
-async def interview_agent_next(payload: AgentTurnPayload):
+async def interview_agent_next(payload: AgentTurnPayload, request: Request):
     """
     Option 2 (AI Agent) endpoint. Given the conversation so far, the LLM decides the
     next question OR signals that the interview is complete.
@@ -842,10 +864,38 @@ Use Indonesian language for the question. Do not use any '*' symbol.
     if llm is None:
         return {"done": True, "question": None, "error": "LLM not configured"}
 
+    # Identity comes from the login cookie, never the request body, so a candidate
+    # can't make the agent read someone else's CV.
+    candidate_email = (request.cookies.get("user_email") or "").lower().strip()
+
+    @tool
+    def get_candidate_cv() -> str:
+        """Read the candidate's submitted CV (experience, skills, education, projects).
+        Use it to ask about specific items in the CV or to check an answer against it."""
+        return load_candidate_cv(candidate_email)
+
+    prompt += (
+        "\nYou have a tool `get_candidate_cv`. Call it when a question about a specific "
+        "experience, project or skill from the candidate's CV would be more relevant, or to "
+        "verify a claim in their answer. After using it, still reply with the STRICT JSON above.\n"
+    )
+    agent = llm.bind_tools([get_candidate_cv])
+    tools_by_name = {"get_candidate_cv": get_candidate_cv}
+
     try:
         # invoke() is blocking; off-loading it keeps the event loop free so the
         # browser's parallel /tts prefetch isn't stuck behind this call.
-        response = await run_in_threadpool(llm.invoke, prompt)
+        messages = [HumanMessage(prompt)]
+        response = await run_in_threadpool(agent.invoke, messages)
+        # One tool round is enough here; capping it bounds latency in a live interview.
+        if response.tool_calls:
+            messages.append(response)
+            for call in response.tool_calls:
+                print(f"[Agent] tool call: {call['name']}")
+                fn = tools_by_name.get(call["name"])
+                result = fn.invoke(call["args"]) if fn else "Unknown tool."
+                messages.append(ToolMessage(result, tool_call_id=call["id"]))
+            response = await run_in_threadpool(llm.invoke, messages)
         raw = (response.content or "").strip()
     except Exception as e:
         print("Agent LLM Error:", e)
