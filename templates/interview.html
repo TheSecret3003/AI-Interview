@@ -157,8 +157,8 @@
                                 </div>
                                 <div class="tf-check tf-room__muted">
                                     <span class="tf-check__icon">✓</span>
-                                    Allow camera and microphone access when
-                                    prompted.
+                                    Allow microphone access when prompted
+                                    (camera is optional).
                                 </div>
                                 <div class="tf-check tf-room__muted">
                                     <span class="tf-check__icon">✓</span>
@@ -897,13 +897,18 @@
                     ? AGENT_FIRST_QUESTION_TEXT
                     : questions[0].text));
 
-                // Request camera & microphone permissions
+                // Microphone is required (answers are transcribed); camera is optional.
                 try {
-                    const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+                    let stream;
+                    try {
+                        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+                    } catch (camErr) {
+                        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    }
                     document.getElementById('candidate-video').srcObject = stream;
                     document.getElementById('camera-container').style.display = 'block';
                 } catch (err) {
-                    alert("Camera and microphone access is required to take this interview. Please allow access and try again.");
+                    alert("Microphone access is required to take this interview. Please allow access and try again.");
                     startBtn.disabled = false;
                     startBtn.textContent = "Start interview";
                     return;

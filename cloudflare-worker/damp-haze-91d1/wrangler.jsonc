@@ -1,0 +1,10 @@
+{
+  "name": "damp-haze-91d1",
+  "main": "src/index.js",
+  "compatibility_date": "2025-09-01",
+  // Run near Google's servers instead of near the (region-blocked) VPS.
+  "placement": { "mode": "smart" },
+  "observability": {
+    "enabled": true
+  }
+}

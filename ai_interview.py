@@ -8,6 +8,7 @@ import os
 import io
 import base64
 import re
+import time
 import wave
 import httpx
 from html import escape
@@ -654,9 +655,8 @@ async def _tts_gemini(text: str) -> str:
     if relay_secret:
         headers["x-relay-auth"] = relay_secret
 
-    # Short timeout: this is a live interview. Waiting 30s for Gemini when Edge
-    # can answer in ~1s is worse than just using Edge.
-    async with httpx.AsyncClient(timeout=float(os.getenv("GEMINI_TTS_TIMEOUT", "8"))) as client:
+    # Long questions take Gemini 8-15s; lines are prefetched, so this rarely blocks.
+    async with httpx.AsyncClient(timeout=float(os.getenv("GEMINI_TTS_TIMEOUT", "20"))) as client:
         r = await client.post(
             f"{base_url}/v1beta/models/{model}:generateContent",
             headers=headers,
@@ -701,11 +701,11 @@ async def _tts_edge(text: str) -> str:
     return base64.b64encode(audio_bytes).decode("utf-8")
 
 
-# Once Gemini TTS has failed (region block, missing key, quota), it almost always
-# keeps failing. Remembering that stops every later question from paying the
-# failed round trip before falling back -- the single biggest time-to-first-voice
-# win when Gemini is unavailable.
-_gemini_tts_broken = False
+# After a Gemini failure, skip it for a cooldown so later questions don't pay the
+# failed round trip -- but retry afterwards, so one transient timeout doesn't
+# disable Gemini until the server restarts.
+GEMINI_TTS_COOLDOWN = 300  # seconds
+_gemini_tts_failed_at = 0.0
 
 
 @router.post("/tts")
@@ -718,18 +718,21 @@ async def generate_tts(payload: TTSPayload):
     The response carries `format`, so the browser must build the data URI from
     it: Gemini returns WAV while Edge returns MP3.
     """
-    global _gemini_tts_broken
+    global _gemini_tts_failed_at
 
     clean_text = payload.text.strip()
     if not clean_text:
         return {"error": "Empty text"}
 
-    if not _gemini_tts_broken:
+    if time.monotonic() - _gemini_tts_failed_at > GEMINI_TTS_COOLDOWN:
         try:
             return {"audio_base64": await _tts_gemini(clean_text), "format": "wav"}
+        except httpx.TimeoutException:
+            # Slow for this (long) text only -- not a reason to skip Gemini for later lines.
+            print("Gemini TTS timed out, using Edge TTS for this line")
         except Exception as e:
-            _gemini_tts_broken = True
-            print(f"Gemini TTS failed ({type(e).__name__}: {e}), using Edge TTS from now on")
+            _gemini_tts_failed_at = time.monotonic()
+            print(f"Gemini TTS failed ({type(e).__name__}: {e}), using Edge TTS for {GEMINI_TTS_COOLDOWN}s")
 
     try:
         return {"audio_base64": await _tts_edge(clean_text), "format": "mp3"}
